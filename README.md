@@ -7,7 +7,7 @@ All I/O is capability-injected: callers explicitly wire `http.Client`, `std.sys.
 ## Install
 
 ```bash
-blood pkg add github:NusretOzates/blood-hf@v0.1.0
+blood pkg add github:NusretOzates/blood-hf@v0.1.0 --name hf --caps Clock,Env,Fs,Net,Process,Random,Scheduler
 ```
 
 ## Usage
