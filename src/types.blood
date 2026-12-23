@@ -75,8 +75,14 @@ pub struct ClientConfig {
     pub max_retries: u32 = 3
     /// Base delay in milliseconds for exponential retry backoff when no `Retry-After` header is present.
     pub base_retry_delay_ms: u64 = 500
+    /// Upper ceiling in milliseconds on any retry delay (including `Retry-After` hints).
+    pub max_retry_delay_ms: u64 = 30_000
+    /// Enables Equal jitter (`[delay / 2, delay]`) via Blood's `schedule` package.
+    pub retry_jitter: bool = true
+    /// Deterministic PRNG seed passed to `schedule.retry_with` for reproducible jitter.
+    pub jitter_seed: u64 = 0x517c_c1b7_2722_0a95u64
     /// `User-Agent` header sent on all outgoing requests.
-    pub user_agent: str = "blood-hf/0.1.0"
+    pub user_agent: str = "blood-hf/0.2.0"
 }
 
 /// Constructs a [[ClientConfig]] populated from environment variables:

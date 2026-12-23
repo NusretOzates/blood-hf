@@ -1,6 +1,161 @@
 /// Deterministic offline tests for the `hf` package using `http.Client.Stub`,
-/// `std.sys.Clock.Test`, and `std.sys.Env.Test`.
+/// `std.sys.Clock.Test`, `std.sys.Env.Test`, and Blood's `parquet` + `schedule` packages.
 namespace hf
+
+priv fn push_uvarint(mut b: std.bytes.Bytes, v_in: u64) {
+    let v: u64 = v_in
+    loop {
+        let byte: u8 = (v & 0x7f).to_u8()
+        v >>= 7
+        if v == 0 {
+            b.push_byte(byte)
+            return
+        }
+        b.push_byte(byte | 0x80)
+    }
+}
+
+@overflow(wrap)
+priv fn zigzag_i64(n: i64) -> u64 {
+    ((n << 1) ^ (n >> 63)).to_u64()
+}
+
+priv fn push_field(mut b: std.bytes.Bytes, fid: i16, mut last_id: i16, wt: u8) {
+    let delta: i32 = fid.to_i32() - last_id.to_i32()
+    if delta > 0 && delta <= 15 {
+        b.push_byte((delta.to_u8() << 4) | (wt & 0x0f))
+    } else {
+        b.push_byte(wt & 0x0f)
+        push_uvarint(mut b, zigzag_i64(fid.to_i64()))
+    }
+    last_id = fid
+}
+
+priv fn push_list(mut b: std.bytes.Bytes, elem_wt: u8, count: u64) {
+    b.push_byte((count.to_u8() << 4) | (elem_wt & 0x0f))
+}
+
+priv fn push_tstr(mut b: std.bytes.Bytes, s: str) {
+    push_uvarint(mut b, s.len())
+    b.push_str(s)
+}
+
+/// Builds a minimal valid uncompressed single-column INT64 Parquet file in memory.
+priv fn build_sample_parquet(col_name: str, vals: Vec<i64>) -> Vec<u8> {
+    let ct_i32: u8 = 5u8
+    let ct_i64: u8 = 6u8
+    let ct_bin: u8 = 8u8
+    let ct_list: u8 = 9u8
+    let ct_struct: u8 = 12u8
+    let ct_stop: u8 = 0u8
+
+    let page_body = std.bytes.Bytes.new()
+    for v in vals {
+        page_body.push_u64_le(v.to_u64())
+    }
+    let num_rows: i64 = vals.len().to_i64()
+    let uncomp_size: i64 = page_body.len().to_i64()
+
+    let f = std.bytes.Bytes.new()
+    f.push_str("PAR1")
+    let data_off: i64 = f.len().to_i64()
+
+    // DataPage V1 header
+    let pl: i16 = 0
+    push_field(mut f, 1, mut pl, ct_i32)
+    push_uvarint(mut f, zigzag_i64(0)) // DATA_PAGE
+    push_field(mut f, 2, mut pl, ct_i32)
+    push_uvarint(mut f, zigzag_i64(uncomp_size))
+    push_field(mut f, 3, mut pl, ct_i32)
+    push_uvarint(mut f, zigzag_i64(uncomp_size))
+    push_field(mut f, 5, mut pl, ct_struct)
+    let v1: i16 = 0
+    push_field(mut f, 1, mut v1, ct_i32)
+    push_uvarint(mut f, zigzag_i64(num_rows))
+    push_field(mut f, 2, mut v1, ct_i32)
+    push_uvarint(mut f, zigzag_i64(0)) // PLAIN
+    push_field(mut f, 3, mut v1, ct_i32)
+    push_uvarint(mut f, zigzag_i64(3)) // RLE def
+    push_field(mut f, 4, mut v1, ct_i32)
+    push_uvarint(mut f, zigzag_i64(3)) // RLE rep
+    f.push_byte(ct_stop)
+    f.push_byte(ct_stop)
+    f.push_bytes(page_body.view_of())
+    let total_size: i64 = f.len().to_i64() - data_off
+
+    // Thrift FileMetaData footer
+    let footer_start: u64 = f.len()
+    let fl: i16 = 0
+    push_field(mut f, 1, mut fl, ct_i32)
+    push_uvarint(mut f, zigzag_i64(1)) // version 1
+    push_field(mut f, 2, mut fl, ct_list)
+    push_list(mut f, ct_struct, 2)
+    // Root schema
+    let s0: i16 = 0
+    push_field(mut f, 4, mut s0, ct_bin)
+    push_tstr(mut f, "root")
+    push_field(mut f, 5, mut s0, ct_i32)
+    push_uvarint(mut f, zigzag_i64(1))
+    f.push_byte(ct_stop)
+    // Leaf column (INT64 = 2, REQUIRED = 0)
+    let s1: i16 = 0
+    push_field(mut f, 1, mut s1, ct_i32)
+    push_uvarint(mut f, zigzag_i64(2))
+    push_field(mut f, 3, mut s1, ct_i32)
+    push_uvarint(mut f, zigzag_i64(0))
+    push_field(mut f, 4, mut s1, ct_bin)
+    push_tstr(mut f, col_name)
+    f.push_byte(ct_stop)
+    // num_rows
+    push_field(mut f, 3, mut fl, ct_i64)
+    push_uvarint(mut f, zigzag_i64(num_rows))
+    // row_groups
+    push_field(mut f, 4, mut fl, ct_list)
+    push_list(mut f, ct_struct, 1)
+    let rg: i16 = 0
+    push_field(mut f, 1, mut rg, ct_list)
+    push_list(mut f, ct_struct, 1)
+    let cc: i16 = 0
+    push_field(mut f, 2, mut cc, ct_i64)
+    push_uvarint(mut f, zigzag_i64(data_off))
+    push_field(mut f, 3, mut cc, ct_struct)
+    let cm: i16 = 0
+    push_field(mut f, 1, mut cm, ct_i32)
+    push_uvarint(mut f, zigzag_i64(2)) // INT64
+    push_field(mut f, 2, mut cm, ct_list)
+    push_list(mut f, ct_i32, 1)
+    push_uvarint(mut f, zigzag_i64(0)) // PLAIN
+    push_field(mut f, 3, mut cm, ct_list)
+    push_list(mut f, ct_bin, 1)
+    push_tstr(mut f, col_name)
+    push_field(mut f, 4, mut cm, ct_i32)
+    push_uvarint(mut f, zigzag_i64(0)) // UNCOMPRESSED
+    push_field(mut f, 5, mut cm, ct_i64)
+    push_uvarint(mut f, zigzag_i64(num_rows))
+    push_field(mut f, 6, mut cm, ct_i64)
+    push_uvarint(mut f, zigzag_i64(total_size))
+    push_field(mut f, 7, mut cm, ct_i64)
+    push_uvarint(mut f, zigzag_i64(total_size))
+    push_field(mut f, 9, mut cm, ct_i64)
+    push_uvarint(mut f, zigzag_i64(data_off))
+    f.push_byte(ct_stop) // ColumnMetaData
+    f.push_byte(ct_stop) // ColumnChunk
+    push_field(mut f, 2, mut rg, ct_i64)
+    push_uvarint(mut f, zigzag_i64(total_size))
+    push_field(mut f, 3, mut rg, ct_i64)
+    push_uvarint(mut f, zigzag_i64(num_rows))
+    f.push_byte(ct_stop) // RowGroup
+    f.push_byte(ct_stop) // FileMetaData
+
+    let footer_len: u32 = (f.len() - footer_start).to_u32()
+    f.push_u32_le(footer_len)
+    f.push_str("PAR1")
+    let out: Vec<u8> = []
+    for b in f.view_of() {
+        out.push(b)
+    }
+    out
+}
 
 test "validate_repo_id accepts valid IDs and rejects traversal or invalid syntax" {
     assert validate_repo_id("openai/gsm8k")
@@ -63,7 +218,7 @@ test "Hub.Live resolves revisions, lists files, downloads raw files, and sends B
         let reqs = http.ClientStubCtrl.requests()
         assert reqs.len() == 3
         assert reqs[0].headers.get("Authorization") == .Some("Bearer hf_secret_123")
-        assert reqs[0].headers.get("User-Agent") == .Some("blood-hf/0.1.0")
+        assert reqs[0].headers.get("User-Agent") == .Some("blood-hf/0.2.0")
     }
 }
 
@@ -93,8 +248,8 @@ test "Hub.Live auto-discovers config via /splits and paginates /rows across mult
     }
 }
 
-test "Hub.Live retries HTTP 429 honoring Retry-After and maps HTTP 401/403/404 errors" {
-    let cfg = ClientConfig { max_retries: 2u32, base_retry_delay_ms: 100u64 }
+test "Hub.Live uses Blood schedule for Retry-After hints and jittered exponential backoff" {
+    let cfg = ClientConfig { max_retries: 2u32, base_retry_delay_ms: 100u64, retry_jitter: true }
     provide { std.sys.Clock.Test, http.Client.Stub(.empty()), Hub.Live(cfg) } {
         let headers = http.ClientHeaders.new()
         let _ = try headers.set("Retry-After", "2")
@@ -105,19 +260,57 @@ test "Hub.Live retries HTTP 429 honoring Retry-After and maps HTTP 401/403/404 e
             move headers,
             std.bytes.of_str("slow down"),
         ))
+        http.ClientStubCtrl.on_get("/api/datasets/flaky/repo/revision/main", 503u16, "unavailable")
         http.ClientStubCtrl.on_get("/api/datasets/priv/repo/revision/main", 401u16, "unauthorized")
         http.ClientStubCtrl.on_get("/api/datasets/gated/repo/revision/main", 403u16, "forbidden")
         http.ClientStubCtrl.on_get("/api/datasets/missing/repo/revision/main", 404u16, "not found")
 
         let r429 = try Hub.resolve_revision("rate/limited", "main")
         assert r429 is .Err(HfError.RateLimited { retry_after_secs: .Some(2u64), .. })
-        // Initial attempt + 2 retries = 3 requests; 2 sleeps of 2s = 4_000_000_000 ns
         assert http.ClientStubCtrl.request_count() == 3u64
+        // 2 retries honoring Retry-After: 2s -> 4s elapsed on virtual clock
         assert std.sys.Clock.Test.reading() == 4_000_000_000u64
+
+        // Jittered exponential backoff on HTTP 503 (attempt 0 in [50ms, 100ms], attempt 1 in [100ms, 200ms])
+        std.sys.Clock.Test.reset()
+        http.ClientStubCtrl.clear_requests()
+        let r503 = try Hub.resolve_revision("flaky/repo", "main")
+        assert r503 is .Err(HfError.HttpStatus { status: 503u16, .. })
+        assert http.ClientStubCtrl.request_count() == 3u64
+        let elapsed_ns = std.sys.Clock.Test.reading()
+        assert elapsed_ns >= 150_000_000u64 && elapsed_ns <= 300_000_000u64
 
         assert (try Hub.resolve_revision("priv/repo", "main")) is .Err(HfError.Unauthorized { .. })
         assert (try Hub.resolve_revision("gated/repo", "main")) is .Err(HfError.Forbidden { .. })
         assert (try Hub.resolve_revision("missing/repo", "main")) is .Err(HfError.NotFound { .. })
         assert (try Hub.resolve_revision("../invalid", "main")) is .Err(HfError.InvalidRepoId { .. })
+    }
+}
+
+test "Hub.inspect_parquet and parquet_column_stats decode Parquet shards via Blood parquet" {
+    let shard = build_sample_parquet("score", [10, 40, 25])
+    let summary = inspect_parquet_bytes(shard.view_of())?
+    assert summary.num_rows == 3
+    assert summary.num_row_groups == 1u64
+    assert summary.columns.len() == 1u64
+    assert summary.columns[0].name == "score"
+    assert summary.columns[0].physical_type == "INT64"
+
+    let stats = parquet_column_stats(shard.view_of(), "score")?
+    assert stats.count == 3u64
+    assert stats.nulls == 0u64
+    assert stats.min_int == 10
+    assert stats.max_int == 40
+
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), Hub.Live(ClientConfig {}) } {
+        http.ClientStubCtrl.on_bytes(
+            .Get,
+            .Exact { path: "/datasets/demo/scores/resolve/deadbeef/data/train.parquet" },
+            200u16,
+            move shard,
+        )
+        let remote = Hub.inspect_parquet("demo/scores", "deadbeef", "data/train.parquet")?
+        assert remote.num_rows == 3
+        assert remote.columns[0].name == "score"
     }
 }

@@ -1,0 +1,77 @@
+/// Pure-Blood Apache Parquet shard inspection helpers backed by Blood's `parquet` package.
+namespace hf
+
+/// Metadata describing one flat leaf column inside a Parquet dataset shard.
+@derive(Eq, Show)
+pub struct ParquetColumnInfo {
+    /// Column name from the Parquet schema.
+    pub name: str
+    /// Physical storage type label (e.g. `"INT64"`, `"DOUBLE"`, `"BYTE_ARRAY"`).
+    pub physical_type: str
+    /// Repetition label (`"REQUIRED"`, `"OPTIONAL"`, or `"REPEATED"`).
+    pub repetition: str
+    /// Whether the column's logical type is unsigned integer.
+    pub is_unsigned: bool
+}
+
+/// Summary of a Parquet file's Thrift footer metadata returned by [[inspect_parquet_bytes]]
+/// and [[Hub.inspect_parquet]].
+@derive(Eq, Show)
+pub struct ParquetSummary {
+    /// Parquet format version recorded in the file footer.
+    pub version: i32
+    /// Total row count across all row groups.
+    pub num_rows: i64
+    /// Number of row groups stored in the file.
+    pub num_row_groups: u64
+    /// Optional writer identifier (`created_by`) from the footer.
+    pub created_by: Option<str>
+    /// Flat leaf column descriptors in schema order.
+    pub columns: Vec<ParquetColumnInfo>
+}
+
+/// Parses a Parquet byte slice's Thrift footer without decoding data pages, returning a
+/// [[ParquetSummary]] of row count, row groups, and leaf column descriptors.
+pub fn inspect_parquet_bytes(bytes: [u8]) -> ParquetSummary fails { HfError } {
+    let meta = try {
+        parquet.read_metadata_slice(bytes)?
+    } catch {
+        err => fail HfError.InvalidResponse { url: "parquet://bytes", message: "invalid Parquet metadata: $err" },
+    }
+    let columns: Vec<ParquetColumnInfo> = []
+    for leaf in meta.leaves {
+        columns.push(ParquetColumnInfo {
+            name: leaf.name.clone(),
+            physical_type: leaf.phys_type.label(),
+            repetition: leaf.repetition.label(),
+            is_unsigned: leaf.is_unsigned,
+        })
+    }
+    ParquetSummary {
+        version: meta.version,
+        num_rows: meta.num_rows,
+        num_row_groups: meta.row_groups.len(),
+        created_by: meta.created_by,
+        columns,
+    }
+}
+
+/// Computes exact count, null count, and min/max statistics for `column_name` directly from
+/// a Parquet shard's byte slice via Blood's `parquet` reader.
+pub fn parquet_column_stats(bytes: [u8], column_name: str) -> parquet.ColStatsResult fails { HfError } {
+    let meta = try {
+        parquet.read_metadata_slice(bytes)?
+    } catch {
+        err => fail HfError.InvalidResponse { url: "parquet://bytes", message: "invalid Parquet metadata: $err" },
+    }
+    let col_idx = try {
+        parquet.find_column(meta, column_name)?
+    } catch {
+        err => fail HfError.InvalidResponse { url: "parquet://bytes", message: "Parquet column '$column_name' lookup failed: $err" },
+    }
+    try {
+        parquet.stats_column_slice(bytes, meta, col_idx)?
+    } catch {
+        err => fail HfError.InvalidResponse { url: "parquet://bytes", message: "Parquet stats failed for '$column_name': $err" },
+    }
+}

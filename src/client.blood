@@ -19,6 +19,9 @@ pub service Hub {
     /// Downloads the raw bytes of `file_path` from dataset `repo_id` at pinned `revision`.
     fn download_file(repo_id: str, revision: str, file_path: str) -> Vec<u8> fails { HfError }
 
+    /// Downloads a Parquet shard at pinned `revision` and parses its Thrift metadata via `parquet`.
+    fn inspect_parquet(repo_id: str, revision: str, file_path: str) -> ParquetSummary fails { HfError }
+
     /// Lists all `(config, split)` combinations indexed by the Datasets Server for `repo_id`.
     fn list_splits(repo_id: str) -> Vec<SplitInfo> fails { HfError }
 
@@ -30,8 +33,9 @@ pub service Hub {
     fn fetch_rows(query: DatasetQuery, limit: i64) -> Vec<std.json.Value> fails { HfError }
 }
 
-/// Live [[Hub]] implementation backed by [[http.Client]] and [[std.sys.Clock]] with automatic
-/// retry backoff on HTTP 429/502/503/504 and retryable transport errors.
+/// Live [[Hub]] implementation backed by [[http.Client]], [[std.sys.Clock]], and Blood's
+/// `schedule` package for jittered exponential retries on HTTP 429/502/503/504 and retryable
+/// transport errors.
 pub layer Hub.Live(config: ClientConfig): Hub needs { http.Client, std.sys.Clock } {
     fn resolve_revision(repo_id: str, revision: str) -> str fails { HfError } {
         do_resolve_revision(config, repo_id, revision)?
@@ -47,6 +51,11 @@ pub layer Hub.Live(config: ClientConfig): Hub needs { http.Client, std.sys.Clock
 
     fn download_file(repo_id: str, revision: str, file_path: str) -> Vec<u8> fails { HfError } {
         do_download_file(config, repo_id, revision, file_path)?
+    }
+
+    fn inspect_parquet(repo_id: str, revision: str, file_path: str) -> ParquetSummary fails { HfError } {
+        let raw = do_download_file(config, repo_id, revision, file_path)?
+        inspect_parquet_bytes(raw.view_of())?
     }
 
     fn list_splits(repo_id: str) -> Vec<SplitInfo> fails { HfError } {
@@ -119,15 +128,38 @@ priv fn is_retryable_status(status: u16) -> bool {
     status == 429u16 || status == 502u16 || status == 503u16 || status == 504u16
 }
 
-priv fn backoff_delay_ms(config: ClientConfig, attempt: u32, retry_after_secs: Option<u64>) -> u64 {
-    if retry_after_secs is .Some(secs) {
-        return secs * 1000u64
+priv struct AttemptErr {
+    err: HfError
+    retryable: bool
+    retry_after_ns: Option<u64>
+}
+
+priv fn build_retry_schedule(config: ClientConfig) -> schedule.Schedule {
+    if config.max_retries == 0u32 {
+        return schedule.never()
     }
-    let mult: u64 = 1u64
-    for _ in 0..attempt {
-        mult = mult * 2u64
+    let base_ns: u64 = config.base_retry_delay_ms * 1_000_000u64
+    let cap_ns: u64 = config.max_retry_delay_ms * 1_000_000u64
+    let s0 = schedule.exponential(base_ns)
+    let s1 = if config.retry_jitter {
+        let j = try s0.jittered(.Equal)
+        match j {
+            .Ok(v) => v,
+            .Err(_) => s0,
+        }
+    } else {
+        s0
     }
-    config.base_retry_delay_ms * mult
+    let c = try s1.capped(cap_ns)
+    let s2 = match c {
+        .Ok(v) => v,
+        .Err(_) => s1,
+    }
+    let r = try s2.with_recurs(config.max_retries.to_u64())
+    match r {
+        .Ok(v) => v,
+        .Err(_) => s2,
+    }
 }
 
 priv fn truncate_error_body(resp: http.ClientResponse) -> str {
@@ -144,53 +176,66 @@ priv fn truncate_error_body(resp: http.ClientResponse) -> str {
     head.to_owned()
 }
 
+priv fn attempt_get(
+    config: ClientConfig,
+    url: str,
+) -> Result<http.ClientResponse, AttemptErr> needs { http.Client } {
+    let req_res = try build_get_request(config, url)
+    let req = match move req_res {
+        .Ok(r) => r,
+        .Err(err) => return .Err(AttemptErr { err, retryable: false, retry_after_ns: .None }),
+    }
+    let res: Result<http.ClientResponse, http.ClientError> = try http.Client.execute(req)
+    match move res {
+        .Ok(resp) => {
+            if resp.is_ok() {
+                return .Ok(resp)
+            }
+            let retry_secs = resp.retry_after_secs()
+            let retry_ns: Option<u64> = match retry_secs {
+                .Some(secs) => .Some(secs * 1_000_000_000u64),
+                .None => .None,
+            }
+            let retryable = is_retryable_status(resp.status)
+            let err: HfError = if resp.status == 401u16 {
+                HfError.Unauthorized { url: url.clone() }
+            } else if resp.status == 403u16 {
+                HfError.Forbidden { url: url.clone() }
+            } else if resp.status == 404u16 {
+                HfError.NotFound { url: url.clone() }
+            } else if resp.status == 429u16 {
+                HfError.RateLimited { url: url.clone(), retry_after_secs: retry_secs }
+            } else {
+                HfError.HttpStatus { status: resp.status, url: url.clone(), body: truncate_error_body(resp) }
+            }
+            .Err(AttemptErr { err, retryable, retry_after_ns: retry_ns })
+        },
+        .Err(err) => {
+            let retryable = err.is_retryable()
+            .Err(AttemptErr {
+                err: HfError.Network { url: url.clone(), message: err.describe() },
+                retryable,
+                retry_after_ns: .None,
+            })
+        },
+    }
+}
+
 priv fn execute_get_with_retries(
     config: ClientConfig,
     url: str,
 ) -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { HfError } {
-    let attempt: u32 = 0
-    loop {
-        let req = build_get_request(config, url)?
-        let res: Result<http.ClientResponse, http.ClientError> = try http.Client.execute(req)
-        match res {
-            .Ok(resp) => {
-                if resp.is_ok() {
-                    return resp
-                }
-                if is_retryable_status(resp.status) && attempt < config.max_retries {
-                    let wait_ms = backoff_delay_ms(config, attempt, resp.retry_after_secs())
-                    if wait_ms > 0 {
-                        std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
-                    }
-                    attempt += 1
-                    continue
-                }
-                if resp.status == 401u16 {
-                    fail HfError.Unauthorized { url: url.clone() }
-                }
-                if resp.status == 403u16 {
-                    fail HfError.Forbidden { url: url.clone() }
-                }
-                if resp.status == 404u16 {
-                    fail HfError.NotFound { url: url.clone() }
-                }
-                if resp.status == 429u16 {
-                    fail HfError.RateLimited { url: url.clone(), retry_after_secs: resp.retry_after_secs() }
-                }
-                fail HfError.HttpStatus { status: resp.status, url: url.clone(), body: truncate_error_body(resp) }
-            },
-            .Err(err) => {
-                if err.is_retryable() && attempt < config.max_retries {
-                    let wait_ms = backoff_delay_ms(config, attempt, .None)
-                    if wait_ms > 0 {
-                        std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
-                    }
-                    attempt += 1
-                    continue
-                }
-                fail HfError.Network { url: url.clone(), message: err.describe() }
-            },
-        }
+    let sched = build_retry_schedule(config)
+    let res = schedule.retry_with<http.ClientResponse, AttemptErr>(
+        sched,
+        config.jitter_seed,
+        { _ => attempt_get(config, url) },
+        { ae => ae.retryable },
+        { ae => ae.retry_after_ns },
+    )
+    match move res {
+        .Ok(resp) => resp,
+        .Err(ae) => fail ae.err,
     }
 }
 
