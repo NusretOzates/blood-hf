@@ -1,0 +1,190 @@
+/// Core types, errors, configuration, and repository-ID validation for the `hf` package.
+namespace hf
+
+/// Default base URL for the Hugging Face Hub REST API and raw file downloads.
+pub const DEFAULT_HUB_URL: str = "https://huggingface.co"
+
+/// Default base URL for the Hugging Face Datasets Server API.
+pub const DEFAULT_DATASETS_SERVER_URL: str = "https://datasets-server.huggingface.co"
+
+/// Default maximum row count requested per `/rows` page from the Datasets Server.
+pub const DEFAULT_PAGE_SIZE: i64 = 100
+
+/// Failure returned by [[Hub]] operations.
+@derive(Eq, Show)
+pub enum HfError {
+    /// Repository ID failed [[validate_repo_id]] validation.
+    InvalidRepoId { repo_id: str }
+    /// Server returned HTTP 401 Unauthorized (missing or invalid token).
+    Unauthorized { url: str }
+    /// Server returned HTTP 403 Forbidden (gated or private repository without access).
+    Forbidden { url: str }
+    /// Server returned HTTP 404 Not Found (unknown repository, revision, config, split, or file).
+    NotFound { url: str }
+    /// Server returned HTTP 429 Too Many Requests and retries were exhausted.
+    RateLimited { url: str, retry_after_secs: Option<u64> }
+    /// Server returned another non-2xx HTTP status code.
+    HttpStatus { status: u16, url: str, body: str }
+    /// Underlying HTTP transport, timeout, header, or connection error.
+    Network { url: str, message: str }
+    /// Response body was not valid UTF-8, valid JSON, or missed an expected field.
+    InvalidResponse { url: str, message: str }
+}
+
+/// Returns a concise, human-readable description of an [[HfError]].
+pub fn HfError.describe(err: HfError) -> str {
+    match err {
+        .InvalidRepoId { repo_id } => "invalid Hugging Face repository ID '$repo_id'",
+        .Unauthorized { url } => "HTTP 401 Unauthorized from $url (check HF_TOKEN)",
+        .Forbidden { url } => "HTTP 403 Forbidden from $url (repository may be gated or private)",
+        .NotFound { url } => "HTTP 404 Not Found from $url",
+        .RateLimited { url, retry_after_secs } => match retry_after_secs {
+            .Some(secs) => "HTTP 429 Too Many Requests from $url (retry after ${secs}s)",
+            .None => "HTTP 429 Too Many Requests from $url",
+        },
+        .HttpStatus { status, url, body } => {
+            if body.len() > 0 {
+                "HTTP $status from $url: $body"
+            } else {
+                "HTTP $status from $url"
+            }
+        },
+        .Network { url, message } => "network error contacting $url: $message",
+        .InvalidResponse { url, message } => "invalid response from $url: $message",
+    }
+}
+
+/// Configuration for [[Hub.Live]] requests, timeouts, authentication, and retry backoff.
+@derive(Eq, Show)
+pub struct ClientConfig {
+    /// Optional Bearer access token (`HF_TOKEN`).
+    pub token: Option<str> = .None
+    /// Base URL for Hub API and raw file resolution (no trailing slash).
+    pub hub_url: str = DEFAULT_HUB_URL
+    /// Base URL for Datasets Server endpoints (no trailing slash).
+    pub datasets_server_url: str = DEFAULT_DATASETS_SERVER_URL
+    /// TCP + TLS connection timeout in milliseconds.
+    pub connect_timeout_ms: u64 = 10_000
+    /// Response headers timeout in milliseconds.
+    pub headers_timeout_ms: u64 = 20_000
+    /// Total end-to-end request timeout in milliseconds.
+    pub total_timeout_ms: u64 = 30_000
+    /// Maximum buffered response payload in bytes (default 32 MiB).
+    pub max_response_bytes: u64 = 33_554_432
+    /// Number of retry attempts after transient errors (`429`, `502`, `503`, `504`, or retryable transport failures).
+    pub max_retries: u32 = 3
+    /// Base delay in milliseconds for exponential retry backoff when no `Retry-After` header is present.
+    pub base_retry_delay_ms: u64 = 500
+    /// `User-Agent` header sent on all outgoing requests.
+    pub user_agent: str = "blood-hf/0.1.0"
+}
+
+/// Constructs a [[ClientConfig]] populated from environment variables:
+/// - `HF_TOKEN` (or fallback `HUGGING_FACE_HUB_TOKEN`) for Bearer authentication.
+/// - `HF_ENDPOINT` to override `hub_url` (trailing slash trimmed).
+pub fn ClientConfig.from_env() -> ClientConfig needs { std.sys.Env } {
+    let token: Option<str> = match std.sys.Env.var_non_empty("HF_TOKEN") {
+        .Some(t) => .Some(t),
+        .None => std.sys.Env.var_non_empty("HUGGING_FACE_HUB_TOKEN"),
+    }
+    let hub_url: str = match std.sys.Env.var_non_empty("HF_ENDPOINT") {
+        .Some(ep) => trim_trailing_slash(ep),
+        .None => DEFAULT_HUB_URL,
+    }
+    ClientConfig { token, hub_url }
+}
+
+/// Returns a copy of `config` with Bearer `token` configured.
+pub fn ClientConfig.with_token(config: ClientConfig, token: str) -> ClientConfig {
+    let next = config.clone()
+    next.token = if token.len() > 0 { .Some(token.clone()) } else { .None }
+    next
+}
+
+/// Dataset split entry returned by the Datasets Server `/splits` endpoint.
+@derive(Eq, Show)
+pub struct SplitInfo {
+    pub dataset: str
+    pub config: str
+    pub split: str
+}
+
+/// Repository tree entry returned by the Hub `/api/datasets/{repo_id}/tree/{revision}` endpoint.
+@derive(Eq, Show)
+pub struct RepoFile {
+    /// Entry kind reported by the Hub (`"file"` or `"directory"`).
+    pub kind: str
+    /// Repository-relative POSIX path (e.g. `"data/train-00000-of-00001.parquet"`).
+    pub path: str
+    /// Git object ID (blob/tree SHA or LFS pointer OID).
+    pub oid: str
+    /// File size in bytes (`0` for directories).
+    pub size: u64
+}
+
+/// Single page of rows returned by [[Hub.fetch_rows_page]].
+pub struct RowsPage {
+    /// Row JSON objects extracted from the page's `"rows"` array.
+    pub rows: Vec<std.json.Value>
+    /// Total row count reported by the server, when available.
+    pub num_rows_total: Option<u64>
+    /// Whether the Datasets Server marked this dataset split as partially indexed.
+    pub partial: bool
+}
+
+/// High-level query coordinates passed to [[Hub.fetch_rows]].
+@derive(Eq, Show)
+pub struct DatasetQuery {
+    /// Hugging Face dataset repository ID (e.g. `"openai/gsm8k"`).
+    pub repo_id: str
+    /// Optional dataset configuration/subset name (`None` auto-discovers via `/splits`).
+    pub config: Option<str> = .None
+    /// Split name to fetch (e.g. `"train"`, `"test"`, `"validation"`).
+    pub split: str = "train"
+    /// Git branch, tag, or commit SHA (default `"main"`).
+    pub revision: str = "main"
+}
+
+/// Validates a Hugging Face repository ID (`"name"` or `"owner/name"`).
+///
+/// Rejects empty strings, leading/trailing whitespace, more than two `/`-separated
+/// segments, `"."`/`".."` segments, segments longer than 96 bytes, or characters
+/// outside `[A-Za-z0-9._-]`.
+pub fn validate_repo_id(repo_id: str) -> bool {
+    if repo_id.len() == 0 || repo_id != repo_id.trim() {
+        return false
+    }
+    let parts = repo_id.split("/")
+    if parts.len() == 0 || parts.len() > 2 {
+        return false
+    }
+    for seg in parts {
+        if seg.len() == 0 || seg.len() > 96 || seg == "." || seg == ".." {
+            return false
+        }
+        let bytes: [u8] = seg
+        for i in 0..bytes.len() {
+            let b: u8 = bytes[i]
+            let ok = (b >= 'a' && b <= 'z')
+                || (b >= 'A' && b <= 'Z')
+                || (b >= '0' && b <= '9')
+                || b == '_'
+                || b == '-'
+                || b == '.'
+            if !ok {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn trim_trailing_slash(s: str) -> str {
+    let trimmed = s.trim()
+    let end: u64 = trimmed.len()
+    while end > 0 && trimmed.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let head: view str = trimmed[..end]
+    head.to_owned()
+}

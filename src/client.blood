@@ -1,0 +1,442 @@
+/// Hugging Face Hub and Datasets Server service (`Hub`) and live HTTP implementation (`Hub.Live`).
+namespace hf
+
+/// Capability-injected Hugging Face Hub and Datasets Server client.
+///
+/// Provide [[Hub.Live]] with an [[http.Client]] and [[std.sys.Clock]] in production,
+/// or pair [[Hub.Live]] with `http.Client.Stub` and `std.sys.Clock.Test` in deterministic
+/// offline tests.
+pub service Hub {
+    /// Resolves `revision` (branch, tag, or SHA) on dataset `repo_id` to its full commit SHA.
+    fn resolve_revision(repo_id: str, revision: str) -> str fails { HfError }
+
+    /// Fetches the raw dataset metadata JSON object from `/api/datasets/{repo_id}/revision/{revision}`.
+    fn dataset_info(repo_id: str, revision: str) -> std.json.Value fails { HfError }
+
+    /// Lists files and directories in dataset `repo_id` at `revision` (pass `""` for repository root).
+    fn list_files(repo_id: str, revision: str, path: str) -> Vec<RepoFile> fails { HfError }
+
+    /// Downloads the raw bytes of `file_path` from dataset `repo_id` at pinned `revision`.
+    fn download_file(repo_id: str, revision: str, file_path: str) -> Vec<u8> fails { HfError }
+
+    /// Lists all `(config, split)` combinations indexed by the Datasets Server for `repo_id`.
+    fn list_splits(repo_id: str) -> Vec<SplitInfo> fails { HfError }
+
+    /// Fetches one page of rows (`length` clamped to `1..=100`) from the Datasets Server `/rows` endpoint.
+    fn fetch_rows_page(repo_id: str, config_name: str, split: str, offset: i64, length: i64) -> RowsPage fails { HfError }
+
+    /// Fetches up to `limit` dataset row objects, auto-discovering `config` via `/splits` when omitted
+    /// and paginating in 100-row batches.
+    fn fetch_rows(query: DatasetQuery, limit: i64) -> Vec<std.json.Value> fails { HfError }
+}
+
+/// Live [[Hub]] implementation backed by [[http.Client]] and [[std.sys.Clock]] with automatic
+/// retry backoff on HTTP 429/502/503/504 and retryable transport errors.
+pub layer Hub.Live(config: ClientConfig): Hub needs { http.Client, std.sys.Clock } {
+    fn resolve_revision(repo_id: str, revision: str) -> str fails { HfError } {
+        do_resolve_revision(config, repo_id, revision)?
+    }
+
+    fn dataset_info(repo_id: str, revision: str) -> std.json.Value fails { HfError } {
+        do_dataset_info(config, repo_id, revision)?
+    }
+
+    fn list_files(repo_id: str, revision: str, path: str) -> Vec<RepoFile> fails { HfError } {
+        do_list_files(config, repo_id, revision, path)?
+    }
+
+    fn download_file(repo_id: str, revision: str, file_path: str) -> Vec<u8> fails { HfError } {
+        do_download_file(config, repo_id, revision, file_path)?
+    }
+
+    fn list_splits(repo_id: str) -> Vec<SplitInfo> fails { HfError } {
+        do_list_splits(config, repo_id)?
+    }
+
+    fn fetch_rows_page(repo_id: str, config_name: str, split: str, offset: i64, length: i64) -> RowsPage fails { HfError } {
+        do_fetch_rows_page(config, repo_id, config_name, split, offset, length)?
+    }
+
+    fn fetch_rows(query: DatasetQuery, limit: i64) -> Vec<std.json.Value> fails { HfError } {
+        do_fetch_rows(config, query, limit)?
+    }
+}
+
+priv fn ensure_repo_id(repo_id: str) fails { HfError } {
+    if !validate_repo_id(repo_id) {
+        fail HfError.InvalidRepoId { repo_id: repo_id.clone() }
+    }
+}
+
+priv fn encode_component(s: str) -> str {
+    let out: str = ""
+    std.url.encode_component(mut out, s)
+    out
+}
+
+priv fn encode_posix_path(path: str) -> str {
+    let cleaned = path.trim()
+    if cleaned.len() == 0 {
+        return ""
+    }
+    let parts = cleaned.split("/")
+    let encoded: Vec<str> = []
+    for seg in parts {
+        if seg.len() > 0 {
+            encoded.push(encode_component(seg))
+        }
+    }
+    std.text.join(encoded, "/")
+}
+
+priv fn build_get_request(config: ClientConfig, url: str) -> http.ClientRequest fails { HfError } {
+    let req = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: config.connect_timeout_ms,
+            headers_ms: config.headers_timeout_ms,
+            total_ms: config.total_timeout_ms,
+            idle_ms: config.headers_timeout_ms,
+        })
+        .with_max_response_bytes(config.max_response_bytes)
+    if config.user_agent.len() > 0 {
+        req = try {
+            req.with_header("User-Agent", config.user_agent)?
+        } catch {
+            err => fail HfError.Network { url: url.clone(), message: "invalid User-Agent header: $err" },
+        }
+    }
+    if config.token is .Some(tok) && tok.len() > 0 {
+        req = try {
+            req.with_bearer(tok)?
+        } catch {
+            err => fail HfError.Network { url: url.clone(), message: "invalid Bearer token: $err" },
+        }
+    }
+    req
+}
+
+priv fn is_retryable_status(status: u16) -> bool {
+    status == 429u16 || status == 502u16 || status == 503u16 || status == 504u16
+}
+
+priv fn backoff_delay_ms(config: ClientConfig, attempt: u32, retry_after_secs: Option<u64>) -> u64 {
+    if retry_after_secs is .Some(secs) {
+        return secs * 1000u64
+    }
+    let mult: u64 = 1u64
+    for _ in 0..attempt {
+        mult = mult * 2u64
+    }
+    config.base_retry_delay_ms * mult
+}
+
+priv fn truncate_error_body(resp: http.ClientResponse) -> str {
+    let raw = std.bytes.to_str(resp.bytes()) ?? ""
+    let trimmed = raw.trim()
+    if trimmed.len() <= 512 {
+        return trimmed
+    }
+    let end: u64 = 512
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1
+    }
+    let head: view str = trimmed[..end]
+    head.to_owned()
+}
+
+priv fn execute_get_with_retries(
+    config: ClientConfig,
+    url: str,
+) -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { HfError } {
+    let attempt: u32 = 0
+    loop {
+        let req = build_get_request(config, url)?
+        let res: Result<http.ClientResponse, http.ClientError> = try http.Client.execute(req)
+        match res {
+            .Ok(resp) => {
+                if resp.is_ok() {
+                    return resp
+                }
+                if is_retryable_status(resp.status) && attempt < config.max_retries {
+                    let wait_ms = backoff_delay_ms(config, attempt, resp.retry_after_secs())
+                    if wait_ms > 0 {
+                        std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
+                    }
+                    attempt += 1
+                    continue
+                }
+                if resp.status == 401u16 {
+                    fail HfError.Unauthorized { url: url.clone() }
+                }
+                if resp.status == 403u16 {
+                    fail HfError.Forbidden { url: url.clone() }
+                }
+                if resp.status == 404u16 {
+                    fail HfError.NotFound { url: url.clone() }
+                }
+                if resp.status == 429u16 {
+                    fail HfError.RateLimited { url: url.clone(), retry_after_secs: resp.retry_after_secs() }
+                }
+                fail HfError.HttpStatus { status: resp.status, url: url.clone(), body: truncate_error_body(resp) }
+            },
+            .Err(err) => {
+                if err.is_retryable() && attempt < config.max_retries {
+                    let wait_ms = backoff_delay_ms(config, attempt, .None)
+                    if wait_ms > 0 {
+                        std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
+                    }
+                    attempt += 1
+                    continue
+                }
+                fail HfError.Network { url: url.clone(), message: err.describe() }
+            },
+        }
+    }
+}
+
+priv fn get_json(
+    config: ClientConfig,
+    url: str,
+) -> std.json.Value needs { http.Client, std.sys.Clock } fails { HfError } {
+    let resp = execute_get_with_retries(config, url)?
+    let txt = try {
+        resp.text()?
+    } catch {
+        err => fail HfError.InvalidResponse { url: url.clone(), message: err.describe() },
+    }
+    try {
+        std.json.Value.parse(txt)?
+    } catch {
+        std.json.Bad { at, .. } => fail HfError.InvalidResponse { url: url.clone(), message: "malformed JSON at byte $at" },
+    }
+}
+
+priv fn json_field_str(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(field) => match field.as_str() {
+            .Some(s) => .Some(s.clone()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn json_field_u64(v: std.json.Value, key: str) -> Option<u64> {
+    match v.get_view(key) {
+        .Some(field) => match field.as_i64() {
+            .Some(n) => if n >= 0 { .Some(n.to_u64()) } else { .None },
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn json_field_bool(v: std.json.Value, key: str) -> Option<bool> {
+    match v.get_view(key) {
+        .Some(field) => field.as_bool(),
+        .None => .None,
+    }
+}
+
+priv fn do_dataset_info(
+    config: ClientConfig,
+    repo_id: str,
+    revision: str,
+) -> std.json.Value needs { http.Client, std.sys.Clock } fails { HfError } {
+    ensure_repo_id(repo_id)?
+    let base = trim_trailing_slash(config.hub_url)
+    let rev_enc = encode_component(revision)
+    let url = "$base/api/datasets/$repo_id/revision/$rev_enc"
+    let info = get_json(config, url)?
+    if !info.is_object() {
+        fail HfError.InvalidResponse { url, message: "expected JSON object from dataset info endpoint" }
+    }
+    info
+}
+
+priv fn do_resolve_revision(
+    config: ClientConfig,
+    repo_id: str,
+    revision: str,
+) -> str needs { http.Client, std.sys.Clock } fails { HfError } {
+    ensure_repo_id(repo_id)?
+    let base = trim_trailing_slash(config.hub_url)
+    let rev_enc = encode_component(revision)
+    let url = "$base/api/datasets/$repo_id/revision/$rev_enc"
+    let info = get_json(config, url)?
+    let .Some(sha) = json_field_str(info, "sha") else {
+        fail HfError.InvalidResponse { url, message: "missing 'sha' field in revision response" }
+    }
+    if sha.len() == 0 {
+        fail HfError.InvalidResponse { url, message: "empty 'sha' field in revision response" }
+    }
+    sha
+}
+
+priv fn do_list_files(
+    config: ClientConfig,
+    repo_id: str,
+    revision: str,
+    path: str,
+) -> Vec<RepoFile> needs { http.Client, std.sys.Clock } fails { HfError } {
+    ensure_repo_id(repo_id)?
+    let base = trim_trailing_slash(config.hub_url)
+    let rev_enc = encode_component(revision)
+    let path_enc = encode_posix_path(path)
+    let url = if path_enc.len() > 0 {
+        "$base/api/datasets/$repo_id/tree/$rev_enc/$path_enc"
+    } else {
+        "$base/api/datasets/$repo_id/tree/$rev_enc"
+    }
+    let val = get_json(config, url)?
+    let .List { items } = val else {
+        fail HfError.InvalidResponse { url, message: "expected JSON array from repository tree endpoint" }
+    }
+    let out: Vec<RepoFile> = []
+    for i in 0..items.len() {
+        let entry = items.get(i)
+        if !entry.is_object() {
+            continue
+        }
+        let kind = json_field_str(entry, "type") ?? "file"
+        let file_path = json_field_str(entry, "path") ?? ""
+        let oid = json_field_str(entry, "oid") ?? ""
+        let size = json_field_u64(entry, "size") ?? 0u64
+        if file_path.len() > 0 {
+            out.push(RepoFile { kind, path: file_path, oid, size })
+        }
+    }
+    out
+}
+
+priv fn do_download_file(
+    config: ClientConfig,
+    repo_id: str,
+    revision: str,
+    file_path: str,
+) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { HfError } {
+    ensure_repo_id(repo_id)?
+    let base = trim_trailing_slash(config.hub_url)
+    let rev_enc = encode_component(revision)
+    let path_enc = encode_posix_path(file_path)
+    if path_enc.len() == 0 {
+        fail HfError.InvalidResponse { url: "$base/datasets/$repo_id/resolve/$rev_enc/", message: "file_path must not be empty" }
+    }
+    let url = "$base/datasets/$repo_id/resolve/$rev_enc/$path_enc"
+    let resp = execute_get_with_retries(config, url)?
+    resp.body
+}
+
+priv fn do_list_splits(
+    config: ClientConfig,
+    repo_id: str,
+) -> Vec<SplitInfo> needs { http.Client, std.sys.Clock } fails { HfError } {
+    ensure_repo_id(repo_id)?
+    let base = trim_trailing_slash(config.datasets_server_url)
+    let ds_enc = encode_component(repo_id)
+    let url = "$base/splits?dataset=$ds_enc"
+    let val = get_json(config, url)?
+    let .Some(sv) = val.get_view("splits") else {
+        fail HfError.InvalidResponse { url, message: "missing 'splits' field in /splits response" }
+    }
+    let owned_sv = sv.to_owned()
+    let .List { items } = owned_sv else {
+        fail HfError.InvalidResponse { url, message: "'splits' field is not a JSON array" }
+    }
+    let out: Vec<SplitInfo> = []
+    for i in 0..items.len() {
+        let entry = items.get(i)
+        if !entry.is_object() {
+            continue
+        }
+        let dataset = json_field_str(entry, "dataset") ?? repo_id.clone()
+        let cfg = json_field_str(entry, "config") ?? ""
+        let sp = json_field_str(entry, "split") ?? ""
+        if cfg.len() > 0 && sp.len() > 0 {
+            out.push(SplitInfo { dataset, config: cfg, split: sp })
+        }
+    }
+    out
+}
+
+priv fn do_fetch_rows_page(
+    config: ClientConfig,
+    repo_id: str,
+    config_name: str,
+    split: str,
+    offset: i64,
+    length: i64,
+) -> RowsPage needs { http.Client, std.sys.Clock } fails { HfError } {
+    ensure_repo_id(repo_id)?
+    let clamped_offset: i64 = if offset < 0 { 0 } else { offset }
+    let clamped_len: i64 = if length < 1 { 1 } else if length > DEFAULT_PAGE_SIZE { DEFAULT_PAGE_SIZE } else { length }
+    let base = trim_trailing_slash(config.datasets_server_url)
+    let ds_enc = encode_component(repo_id)
+    let cfg_enc = encode_component(config_name)
+    let split_enc = encode_component(split)
+    let url = "$base/rows?dataset=$ds_enc&config=$cfg_enc&split=$split_enc&offset=$clamped_offset&length=$clamped_len"
+    let page = get_json(config, url)?
+    let rows: Vec<std.json.Value> = []
+    if page.get_view("rows") is .Some(rv) {
+        let owned_rv = rv.to_owned()
+        if owned_rv is .List { items } {
+            for i in 0..items.len() {
+                let item = items.get(i)
+                if item.get_view("row") is .Some(row_v) {
+                    let row_owned = row_v.to_owned()
+                    if row_owned.is_object() {
+                        rows.push(row_owned)
+                    }
+                }
+            }
+        }
+    }
+    RowsPage {
+        rows,
+        num_rows_total: json_field_u64(page, "num_rows_total"),
+        partial: json_field_bool(page, "partial") ?? false,
+    }
+}
+
+priv fn do_fetch_rows(
+    config: ClientConfig,
+    query: DatasetQuery,
+    limit: i64,
+) -> Vec<std.json.Value> needs { http.Client, std.sys.Clock } fails { HfError } {
+    ensure_repo_id(query.repo_id)?
+    if limit <= 0 {
+        return []
+    }
+    let config_name: str = match query.config {
+        .Some(c) => c,
+        .None => {
+            let splits = do_list_splits(config, query.repo_id)?
+            for s in splits {
+                if s.split == query.split {
+                    break s.config.clone()
+                }
+            } else {
+                "default"
+            }
+        },
+    }
+
+    let rows: Vec<std.json.Value> = []
+    let offset: i64 = 0
+    while offset < limit {
+        let batch_len = std.num.min<i64>(DEFAULT_PAGE_SIZE, limit - offset)
+        let page = do_fetch_rows_page(config, query.repo_id, config_name, query.split, offset, batch_len)?
+        let got: i64 = page.rows.len().to_i64()
+        if got == 0 {
+            break
+        }
+        for row in page.rows {
+            rows.push(row.clone())
+        }
+        offset += got
+        if got < batch_len {
+            break
+        }
+    }
+    rows
+}

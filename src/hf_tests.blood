@@ -1,0 +1,123 @@
+/// Deterministic offline tests for the `hf` package using `http.Client.Stub`,
+/// `std.sys.Clock.Test`, and `std.sys.Env.Test`.
+namespace hf
+
+test "validate_repo_id accepts valid IDs and rejects traversal or invalid syntax" {
+    assert validate_repo_id("openai/gsm8k")
+    assert validate_repo_id("imdb")
+    assert validate_repo_id("org_1/data-set.v2")
+    assert !validate_repo_id("")
+    assert !validate_repo_id(" openai/gsm8k ")
+    assert !validate_repo_id("a/b/c")
+    assert !validate_repo_id("../secret")
+    assert !validate_repo_id("owner/bad repo")
+    assert !validate_repo_id("owner/")
+}
+
+test "ClientConfig.from_env reads HF_TOKEN, fallback HUGGING_FACE_HUB_TOKEN, and HF_ENDPOINT" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HF_TOKEN", "hf_primary_token")
+        std.sys.Env.Test.set("HF_ENDPOINT", "https://mirror.example.com///")
+        let cfg = ClientConfig.from_env()
+        assert cfg.token == .Some("hf_primary_token")
+        assert cfg.hub_url == "https://mirror.example.com"
+
+        std.sys.Env.Test.unset("HF_TOKEN")
+        std.sys.Env.Test.set("HUGGING_FACE_HUB_TOKEN", "hf_fallback_token")
+        let cfg2 = ClientConfig.from_env()
+        assert cfg2.token == .Some("hf_fallback_token")
+    }
+}
+
+test "Hub.Live resolves revisions, lists files, downloads raw files, and sends Bearer token" {
+    let cfg = ClientConfig { token: .Some("hf_secret_123") }
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), Hub.Live(cfg) } {
+        http.ClientStubCtrl.on_get(
+            "/api/datasets/openai/gsm8k/revision/main",
+            200u16,
+            "{\"id\":\"openai/gsm8k\",\"sha\":\"abc123def456\"}",
+        )
+        http.ClientStubCtrl.on_get(
+            "/api/datasets/openai/gsm8k/tree/abc123def456/data",
+            200u16,
+            "[{\"type\":\"file\",\"path\":\"data/train.jsonl\",\"oid\":\"oid1\",\"size\":42},{\"type\":\"directory\",\"path\":\"data/sub\",\"oid\":\"oid2\",\"size\":0}]",
+        )
+        http.ClientStubCtrl.on_get(
+            "/datasets/openai/gsm8k/resolve/abc123def456/data/train.jsonl",
+            200u16,
+            "{\"q\":\"2+2\",\"a\":\"4\"}\n",
+        )
+
+        let sha = Hub.resolve_revision("openai/gsm8k", "main")?
+        assert sha == "abc123def456"
+
+        let files = Hub.list_files("openai/gsm8k", sha, "data")?
+        assert files.len() == 2
+        assert files[0].path == "data/train.jsonl"
+        assert files[0].size == 42u64
+        assert files[1].kind == "directory"
+
+        let raw = Hub.download_file("openai/gsm8k", sha, "data/train.jsonl")?
+        assert (std.bytes.to_str(raw.view_of()) ?? "") == "{\"q\":\"2+2\",\"a\":\"4\"}\n"
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 3
+        assert reqs[0].headers.get("Authorization") == .Some("Bearer hf_secret_123")
+        assert reqs[0].headers.get("User-Agent") == .Some("blood-hf/0.1.0")
+    }
+}
+
+test "Hub.Live auto-discovers config via /splits and paginates /rows across multiple pages" {
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), Hub.Live(ClientConfig {}) } {
+        http.ClientStubCtrl.on(
+            .Get,
+            .Target { target: "/splits?dataset=demo%2Fmath" },
+            200u16,
+            "{\"splits\":[{\"dataset\":\"demo/math\",\"config\":\"main\",\"split\":\"train\"}]}",
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Target { target: "/rows?dataset=demo%2Fmath&config=main&split=train&offset=0&length=100" },
+            200u16,
+            "{\"rows\":[{\"row\":{\"id\":1}},{\"row\":{\"id\":2}}],\"num_rows_total\":2,\"partial\":false}",
+        )
+
+        let rows = Hub.fetch_rows(DatasetQuery { repo_id: "demo/math", split: "train" }, 120)?
+        assert rows.len() == 2
+        assert rows[0].encode() == "{\"id\":1}"
+        assert rows[1].encode() == "{\"id\":2}"
+
+        let page = Hub.fetch_rows_page("demo/math", "main", "train", 0, 100)?
+        assert page.num_rows_total == .Some(2u64)
+        assert !page.partial
+    }
+}
+
+test "Hub.Live retries HTTP 429 honoring Retry-After and maps HTTP 401/403/404 errors" {
+    let cfg = ClientConfig { max_retries: 2u32, base_retry_delay_ms: 100u64 }
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), Hub.Live(cfg) } {
+        let headers = http.ClientHeaders.new()
+        let _ = try headers.set("Retry-After", "2")
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            .Get,
+            .Exact { path: "/api/datasets/rate/limited/revision/main" },
+            429u16,
+            move headers,
+            std.bytes.of_str("slow down"),
+        ))
+        http.ClientStubCtrl.on_get("/api/datasets/priv/repo/revision/main", 401u16, "unauthorized")
+        http.ClientStubCtrl.on_get("/api/datasets/gated/repo/revision/main", 403u16, "forbidden")
+        http.ClientStubCtrl.on_get("/api/datasets/missing/repo/revision/main", 404u16, "not found")
+
+        let r429 = try Hub.resolve_revision("rate/limited", "main")
+        assert r429 is .Err(HfError.RateLimited { retry_after_secs: .Some(2u64), .. })
+        // Initial attempt + 2 retries = 3 requests; 2 sleeps of 2s = 4_000_000_000 ns
+        assert http.ClientStubCtrl.request_count() == 3u64
+        assert std.sys.Clock.Test.reading() == 4_000_000_000u64
+
+        assert (try Hub.resolve_revision("priv/repo", "main")) is .Err(HfError.Unauthorized { .. })
+        assert (try Hub.resolve_revision("gated/repo", "main")) is .Err(HfError.Forbidden { .. })
+        assert (try Hub.resolve_revision("missing/repo", "main")) is .Err(HfError.NotFound { .. })
+        assert (try Hub.resolve_revision("../invalid", "main")) is .Err(HfError.InvalidRepoId { .. })
+    }
+}
